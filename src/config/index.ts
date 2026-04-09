@@ -42,6 +42,9 @@ interface Config {
   sentryAutoFixThreshold: number;
   adminPhone: string;
 
+  // SQLite
+  sqliteDbPath: string;
+
   // Derived
   jobsDir: string;
 }
@@ -104,6 +107,8 @@ function loadConfig(): Config {
     sentryWebhookSecret: optionalEnv('SENTRY_WEBHOOK_SECRET', ''),
     sentryAutoFixThreshold: parseInt(optionalEnv('SENTRY_AUTO_FIX_THRESHOLD', '10'), 10),
     adminPhone: optionalEnv('ADMIN_PHONE', ''),
+
+    sqliteDbPath: optionalEnv('SQLITE_DB_PATH', '/tmp/claude-agent-history.db'),
 
     jobsDir: '/tmp/claude-jobs',
   };

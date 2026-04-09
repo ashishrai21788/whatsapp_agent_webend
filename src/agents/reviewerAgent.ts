@@ -53,7 +53,7 @@ export async function reviewFix(
   filesChanged: string[],
   repoPath: string,
   log: Logger,
-  options?: { bugSeverity?: string }
+  options?: { bugSeverity?: string; jobId?: string }
 ): Promise<ReviewResult> {
   const prompt = REVIEW_PROMPT_TEMPLATE
     .replace('{issueText}', issueText.slice(0, 1000))
@@ -63,7 +63,7 @@ export async function reviewFix(
   log.info({ filesChanged: filesChanged.length }, 'Reviewer agent analyzing diff');
 
   try {
-    const response = await callClaude(prompt, log, { cwd: repoPath });
+    const response = await callClaude(prompt, log, { cwd: repoPath, jobId: options?.jobId, step: 'reviewer' });
     const result = parseJsonResponse<ReviewResult>(response);
 
     return {

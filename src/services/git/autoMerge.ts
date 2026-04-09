@@ -6,8 +6,9 @@ import { config } from '../../config';
 import { logger } from '../../utils/logger';
 import { mergePullRequest, deleteBranch } from './gitService';
 import { sendMessage } from '../whatsapp/whatsappService';
-import { setSession, clearSession } from '../session/sessionService';
+import { getSession, setSession, clearSession } from '../session/sessionService';
 import { cleanupJob } from '../cleanup';
+import { persistJobToHistory } from '../history/jobHistoryService';
 
 type CIStatus = 'success' | 'failure' | 'pending';
 
@@ -91,6 +92,8 @@ export async function watchCIAndAutoMerge(
         try {
           await mergePullRequest(prNumber, log);
           await deleteBranch(branchName, log);
+          const session = await getSession(phone);
+          if (session) persistJobToHistory(session, 'auto_merged');
           await autoMergeCleanup(phone, jobId, branchName);
           await sendMessage(
             phone,

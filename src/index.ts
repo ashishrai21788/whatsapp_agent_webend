@@ -15,6 +15,7 @@ import { handleSentryWebhook } from './api/sentryWebhook';
 import { signatureVerifier } from './middleware/signatureVerifier';
 import { rateLimiter } from './middleware/rateLimiter';
 import { startCleanupCron, stopCleanupCron } from './cron/cleanup';
+import { initJobHistoryDb, closeJobHistoryDb } from './services/history/jobHistoryService';
 
 const app = express();
 
@@ -58,12 +59,14 @@ app.use('/preview', express.static(path.join(config.jobsDir)));
 const server = app.listen(config.port, () => {
   logger.info({ port: config.port, env: config.nodeEnv }, 'Server started');
   startCleanupCron();
+  initJobHistoryDb();
 });
 
 // ── Graceful shutdown ──
 async function shutdown(signal: string): Promise<void> {
   logger.info({ signal }, 'Server shutting down');
   stopCleanupCron();
+  closeJobHistoryDb();
   server.close(() => {
     logger.info('HTTP server closed');
     process.exit(0);

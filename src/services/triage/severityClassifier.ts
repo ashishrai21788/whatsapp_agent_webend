@@ -55,12 +55,13 @@ SEVERITY RULES (only for intent=fix, for query use LOW):
 
 export async function classifyBug(
   issueText: string,
-  log: Logger
+  log: Logger,
+  jobId?: string,
 ): Promise<TriageResult> {
   const prompt = TRIAGE_PROMPT.replace('{issueText}', issueText.slice(0, 1500));
 
   try {
-    const response = await callClaude(prompt, log, { timeoutMs: 60_000 });
+    const response = await callClaude(prompt, log, { timeoutMs: 60_000, jobId, step: 'triage' });
     const parsed = parseJsonResponse<any>(response);
 
     const intent: Intent = parsed.intent === 'query' ? 'query' : 'fix';

@@ -43,6 +43,10 @@ export interface Session {
   architectureDoc?: string;    // Cached ArchitectureDoc JSON
   scanJson?: string;           // Cached SurfaceScanResult JSON
   isKnownProject?: boolean;    // Whether profile came from cache
+  // v4: Token tracking
+  tokenInputTotal?: number;
+  tokenOutputTotal?: number;
+  estimatedCostUsd?: number;
 }
 
 const SESSION_PREFIX = 'session:';

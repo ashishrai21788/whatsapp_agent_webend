@@ -11,7 +11,7 @@ npm install
 # Type-check (no emit)
 npx tsc --noEmit
 
-# Build
+# Build (TypeScript → dist/)
 npm run build
 
 # Local development (requires Redis running)
@@ -24,15 +24,12 @@ npm run simulate                            # default issue text
 npm run simulate "describe the bug here"    # custom issue text
 
 # Test scripts (each exits 0 on success)
-npm run test:claude      # Docker sandbox image + container tests
+npm run test:claude      # Claude CLI invocation test
 npm run test:git         # Clone, branch, commit against configured repo
 npm run test:whatsapp    # Send test message + interactive button via API
 
-# Build sandbox Docker image (required before first run)
-docker build -f docker/sandbox/Dockerfile -t claude-sandbox:latest .
-
-# Production (compiled JS)
-npm run start              # API server (requires prior `npm run build`)
+# Production (compiled JS — requires prior `npm run build`)
+npm run start              # API server
 npm run start:worker       # Worker process
 docker-compose up -d       # Or: Redis + API + Worker via Docker
 ```
@@ -67,6 +64,10 @@ The triage step classifies requests as **fix** or **query**:
 - **Fix path**: Full 7-step pipeline (clone → analyze → fix → build → PR)
 - **Query path**: Clone repo → run Claude in read-only mode → send plain text answer → cleanup. No branch, no build, no PR. Session returns to `idle` immediately after answering.
 
+### Worker Re-entry via `continueFrom`
+
+When a new/unknown project pauses at `awaiting_understanding_confirm`, the user's PROCEED reply in `messageHandler.ts` re-enqueues the job with `continueFrom: 'fix'`. The worker detects this flag and **skips** steps 1-3 (triage, clone, intelligence), jumping straight to the fixer step using the already-cloned repo and cached intelligence from the session.
+
 ### Key Types
 
 ```typescript
@@ -97,7 +98,7 @@ type SessionState =
 | `src/services/session/sessionService.ts` | Redis-backed session CRUD, keyed by phone number, 6h TTL |
 | `src/services/claude/runner.ts` | Spawns Claude Code CLI on host with minimal env, parses JSON output |
 | `src/services/claude/callClaude.ts` | Lightweight Claude API wrapper with retry (used by triage, reviewer, healer) |
-| `src/services/claude/env.ts` | Builds safe child-process environment — blocks secrets, allows only PATH/HOME/LANG/auth vars |
+| `src/services/claude/env.ts` | Builds safe child-process environment — inherits full env, blocks secrets via `BLOCKED_VARS` set |
 | `src/services/intelligence/*` | Project intelligence: surfaceScan, deepAnalysis, profileCache, understandingReport |
 | `src/services/git/gitService.ts` | Clone, branch, commit, push, PR create/merge/close via GitHub API |
 | `src/services/git/autoMerge.ts` | Polls CI every 30s, auto-merges low-risk fixes on green |
@@ -107,26 +108,17 @@ type SessionState =
 | `src/services/cleanup.ts` | `cleanupJob()` — synchronous `fs.rmSync`, never throws, used in finally blocks |
 | `src/agents/reviewerAgent.ts` | Second Claude reviews diffs for bugs/security/logic; triggers up to 2 retry cycles |
 | `src/agents/buildHealer.ts` | On build failure: Claude reads errors + applies fix (up to 3 attempts) |
-| `src/api/sentryWebhook.ts` | Auto-creates jobs from Sentry production errors (filters by severity/threshold) |
+| `src/api/sentryWebhook.ts` | Auto-creates jobs from Sentry production errors (filters by level, routes to `config.adminPhone`) |
 | `src/cron/cleanup.ts` | Runs every 30min: removes sessions >6h and temp dirs >6h |
 | `src/utils/logger.ts` | Pino JSON structured logger |
 | `src/utils/redis.ts` | Redis connection pool (ioredis) |
-
-## Understanding Confirmation Gate
-
-For **new/unknown projects**, the pipeline pauses after project analysis:
-1. Worker analyzes project → generates understanding report via WhatsApp
-2. **Pauses** — state moves to `awaiting_understanding_confirm`
-3. User replies: PROCEED / DETAILS / CANCEL
-4. On PROCEED: re-enqueues job with `continueFrom='fix'` to skip re-analysis
-5. **Known projects** (cached profile) skip the gate entirely
 
 ## Multi-Agent Verification Pipeline
 
 The worker orchestrates three Claude-powered agents:
 1. **Fixer** (`runner.ts`) — writes the code fix with full project intelligence context
-2. **Reviewer** (`reviewerAgent.ts`) — validates diff for correctness, security, logic errors; can reject up to 2 times with feedback
-3. **Build Healer** (`buildHealer.ts`) — on build failure, reads error output and applies fixes (up to 3 attempts)
+2. **Reviewer** (`reviewerAgent.ts`) — validates diff for correctness, security, logic errors; can reject up to 2 times with feedback that gets appended to the fixer prompt for retry
+3. **Build Healer** (`buildHealer.ts`) — on build failure, reads error output and applies fixes (up to 3 attempts) without reverting the original fix
 
 High/Critical severity always requires reviewer pass. Low severity with ≤3 files changed may auto-push.
 
@@ -143,19 +135,19 @@ Multi-phase analysis before Claude runs, cached in Redis (7-day TTL):
 
 ## Non-Negotiable Rules
 
-These rules are enforced across the codebase. Verify after any change:
+These rules are enforced across the codebase. Detailed enforcement guidance lives in `.claude/rules/`. Verify after any change:
 
 | Rule | Requirement | Where to verify |
 |------|-------------|-----------------|
-| RULE-004 | Claude Code runs on host with **minimal env** (no secrets leaked). Only PATH, HOME, LANG, auth vars passed. | `runner.ts`, `callClaude.ts`, `env.ts` |
+| RULE-004 | Claude CLI child process inherits full env with secrets **blocked** via `BLOCKED_VARS` set in `env.ts`. Never pass GITHUB_TOKEN, WHATSAPP_TOKEN, REDIS_URL. | `env.ts`, `runner.ts`, `callClaude.ts` |
 | RULE-005 | Session persisted to Redis **before AND after** every state change | `jobWorker.ts`, `messageHandler.ts` |
 | RULE-006 | `POST /webhook` returns 200 with **zero awaits** before `res.sendStatus(200)` | `messageHandler.ts:handleWebhook()` |
-| RULE-007 | No `process.env` outside `src/config/index.ts` (except PATH/HOME/LANG for child spawns) | `grep -r "process.env\." src/ \| grep -v src/config` |
-| RULE-009 | `cleanupJob()` called on ALL exit paths via try/finally | `jobWorker.ts` |
+| RULE-007 | No `process.env` outside `src/config/index.ts` (exception: `env.ts` with `// hook-exempt` comment) | `grep -r "process.env\." src/ \| grep -v src/config \| grep -v hook-exempt` |
+| RULE-009 | `cleanupJob()` called on ALL exit paths via try/finally; `finally` checks `activeStates` before deleting repo | `jobWorker.ts` |
 | RULE-010 | Phone whitelist is THE FIRST CHECK in message processing | `messageHandler.ts:processWebhookAsync()` |
 | RULE-012 | Long WhatsApp messages auto-split at 3500 chars with `[1/N]` pagination | `whatsappService.ts:splitMessage()` |
 | RULE-013 | Rate limiter counts only job submissions, NOT help/status/cancel messages | `rateLimiter.ts`, `messageHandler.ts:incrementJobCount()` |
-| RULE-015 | Webhook signature verified via `crypto.timingSafeEqual` | `signatureVerifier.ts` |
+| RULE-015 | Webhook signature verified via `crypto.timingSafeEqual` — never `===` | `signatureVerifier.ts` |
 
 ## Timeout Reference
 
@@ -171,11 +163,13 @@ These rules are enforced across the codebase. Verify after any change:
 
 ## Claude Code Execution
 
-Claude Code runs directly on host via CLI (`claude --print --output-format json --permission-mode bypassPermissions --max-turns 25`). Child process receives a **minimal environment** built by `src/services/claude/env.ts` (PATH, HOME, LANG, CLAUDE_CONFIG_DIR, ANTHROPIC_API_KEY) — secrets like GITHUB_TOKEN and WHATSAPP_TOKEN are NOT passed.
+Claude Code runs directly on host via CLI (`claude --print --output-format json --permission-mode bypassPermissions --max-turns 25`). Child process receives env built by `src/services/claude/env.ts`: full system env inherited (macOS Keychain access for subscription auth) with `BLOCKED_VARS` stripped (GITHUB_TOKEN, WHATSAPP_TOKEN, REDIS_URL, CLAUDECODE session vars, etc.).
 
 **Two auth modes** (configured in `src/config/index.ts`):
-1. **Claude Subscription** (recommended): Set `CLAUDE_AUTH_DIR=~/.claude` — uses OAuth tokens from `claude login`. Requires full system env inheritance for macOS Keychain access.
-2. **Anthropic API Key**: Set `ANTHROPIC_API_KEY` — passed directly to child process.
+1. **Claude Subscription** (recommended): Leave `ANTHROPIC_API_KEY` empty, set `CLAUDE_AUTH_DIR=~/.claude`. Uses OAuth tokens from `claude login`. Requires full system env inheritance for macOS Keychain access.
+2. **Anthropic API Key**: Set `ANTHROPIC_API_KEY` — passed directly to child process. `CLAUDE_AUTH_DIR` is ignored.
+
+**Docker sandbox** (`docker/sandbox/Dockerfile`) exists as an alternative execution environment (non-root, `--network none --memory 1g --cpus 1`) but is **not used by the default host-based runner**. The `npm run test:claude` script validates this image.
 
 ## GitHub Token Scopes
 
@@ -183,9 +177,9 @@ Fine-grained PAT requires: **Contents** (read/write), **Pull requests** (read/wr
 
 ## Error Handling Patterns
 
-- `sendMessage()` **never throws** — catches errors, retries once on 5xx, logs failures
-- `cleanupJob()` **never throws** — synchronous, errors swallowed and logged
-- Worker uses **try/finally** — cleanup runs on failed states in the finally block
+- `sendMessage()` **never throws** — catches errors, retries once on 5xx, logs failures. Safe to call in catch blocks.
+- `cleanupJob()` **never throws** — synchronous `fs.rmSync`, errors swallowed and logged
+- Worker uses **try/finally** — `finally` checks `activeStates` (`awaiting_understanding_confirm`, `awaiting_push_confirm`, `pushing`, `pr_created`) before cleanup to preserve repo dirs for pending user actions
 - Rate limiter **fails open** — if Redis is down, requests are allowed through
 - PR creation handles **422** — looks up existing PR on the same branch
 - Push failure keeps state at `awaiting_push_confirm` so user can retry with YES
@@ -202,6 +196,7 @@ Rate limiter sends `res.sendStatus(200)` and returns without calling `next()` wh
 - **Session-based state machine over Redis** — survives server restarts; 6h TTL prevents zombie sessions.
 - **Contextual prompts** — Claude receives full project intelligence (architecture, conventions, risk zones) before fixing, reducing hallucination.
 - **Auto-merge for low-risk** — LOW severity + ≤3 files + CI green → merged without human intervention.
+- **Blocklist env strategy** — `env.ts` inherits full process env and blocks specific secrets, rather than allowlisting. This preserves macOS Keychain access needed for subscription auth. When adding new secret env vars, add them to `BLOCKED_VARS` in `env.ts`.
 
 ## Claude Code Tooling (`.claude/`)
 
@@ -213,7 +208,7 @@ Development-time rules, commands, and hooks live in `.claude/`:
 **Slash commands** (`.claude/commands/`) — project-specific workflows invoked via `/command-name`:
 `verify-rules`, `typecheck`, `check-env-leak`, `check-security`, `review-worker`, `debug-pipeline`, `simulate`, `add-state`, `add-message-template`
 
-**Hooks** (`.claude/hooks/`) — git-style hooks that run on edit/save:
-- `check-env-leak.sh` — blocks `process.env` outside `src/config/index.ts` (RULE-007)
-- `protect-critical-files.sh` — prevents accidental edits to protected files
-- `typecheck.sh` — runs `npx tsc --noEmit` after edits
+**Hooks** (`.claude/hooks/`) — shell scripts triggered on file edits:
+- `check-env-leak.sh` — blocks `process.env` outside `src/config/index.ts`; skips lines with `// hook-exempt` (RULE-007)
+- `protect-critical-files.sh` — warns on edits to `signatureVerifier.ts`, `rateLimiter.ts`, `config/index.ts` (warn-only, does not block)
+- `typecheck.sh` — runs `npx tsc --noEmit` after `.ts` file edits

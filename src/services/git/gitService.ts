@@ -81,11 +81,14 @@ export async function getGitDiff(repoPath: string, log: Logger): Promise<string>
 }
 
 // SKILL-06: commit_and_push
+// `knownChangedFiles` = files Claude reported changing. Used to filter untracked files so
+// build artifacts, node_modules, etc. don't leak into the commit.
 export async function commitAndPush(
   repoPath: string,
   branchName: string,
   summary: string,
-  log: Logger
+  log: Logger,
+  knownChangedFiles: string[] = [],
 ): Promise<void> {
   const git: SimpleGit = simpleGit(repoPath);
 
@@ -93,20 +96,47 @@ export async function commitAndPush(
     await git.addConfig('user.email', 'whatsapp-agent@bot.local');
     await git.addConfig('user.name', 'WhatsApp Agent');
 
-    // Only stage files that were actually modified/added/deleted — NOT the entire repo.
-    // git.add('.') would stage everything, causing the PR to contain the full project.
     const status = await git.status();
-    const filesToStage = [
+
+    // Tracked files that were modified/deleted/renamed — always safe to stage
+    const trackedChanges = [
       ...status.modified,
-      ...status.not_added,
-      ...status.created,
       ...status.deleted,
       ...status.renamed.map(r => r.to),
     ];
 
+    // Untracked (not_added) and freshly created files — only stage if Claude reported them.
+    // This prevents build artifacts (dist/, build/), node_modules, .env, etc. from leaking in.
+    const untrackedFiles = [...status.not_added, ...status.created];
+    const allowedSet = new Set(knownChangedFiles.map(f => f.replace(/^\/+/, '')));
+    const filteredNew = untrackedFiles.filter(f => allowedSet.has(f));
+
+    const allCandidates = [...trackedChanges, ...filteredNew];
+
+    // Filter out files that don't exist on disk (e.g. build artifacts created then cleaned up)
+    // and files matched by .gitignore. Deletions (status.deleted) are tracked separately.
+    const deletions = new Set(status.deleted);
+    const filesToStage = allCandidates.filter(f => {
+      if (deletions.has(f)) return true; // deletions won't exist on disk — that's expected
+      return fs.existsSync(path.join(repoPath, f));
+    });
+
+    const skippedMissing = allCandidates.length - filesToStage.length;
+    if (skippedMissing > 0) {
+      log.warn({ branchName, skippedMissing }, 'Skipped non-existent files from commit');
+    }
+
     if (filesToStage.length === 0) {
       throw new Error('No files changed — nothing to commit');
     }
+
+    log.info({
+      branchName,
+      trackedChanges: trackedChanges.length,
+      newFilesStaged: filteredNew.length,
+      newFilesSkipped: untrackedFiles.length - filteredNew.length,
+      skippedMissing,
+    }, 'Staging files for commit');
 
     await git.add(filesToStage);
     await git.commit(`fix: ${summary.slice(0, 72)}`);

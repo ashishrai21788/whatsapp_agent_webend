@@ -38,8 +38,32 @@ import {
   MSG_BUILD_HEALED,
 } from '../services/whatsapp/whatsappService';
 import { cleanupJob } from '../services/cleanup';
+import { initJobHistoryDb, closeJobHistoryDb, persistJobToHistory } from '../services/history/jobHistoryService';
+import { getJobTokenUsage, getTotalTokens, estimateCostUsd, clearJobTokenUsage } from '../services/cost/tokenEstimator';
 
 const MAX_REVIEW_RETRIES = 2;
+
+/**
+ * Flush accumulated token usage from in-memory accumulator to Redis session.
+ * Called before terminal states so persistJobToHistory can read the data.
+ * Fire-and-forget — never throws.
+ */
+async function flushTokensToSession(phone: string, jobId: string): Promise<void> {
+  try {
+    const usage = getJobTokenUsage(jobId);
+    if (!usage) return;
+    const totals = getTotalTokens(usage);
+    if (totals.inputTokens === 0 && totals.outputTokens === 0) return;
+    const cost = estimateCostUsd(totals.inputTokens, totals.outputTokens);
+    await setSession(phone, {
+      tokenInputTotal: totals.inputTokens,
+      tokenOutputTotal: totals.outputTokens,
+      estimatedCostUsd: cost,
+    });
+  } catch {
+    // Fire-and-forget
+  }
+}
 
 async function processJob(job: Job<AgentJobData>): Promise<void> {
   const { jobId, phone, issueText, continueFrom } = job.data;
@@ -64,7 +88,7 @@ async function processJob(job: Job<AgentJobData>): Promise<void> {
     await setSession(phone, { state: 'claude_running', jobId });
     await sendMessage(phone, '*[Step 1/7]* Analyzing your request...');
 
-    const triage = await classifyBug(issueText, log);
+    const triage = await classifyBug(issueText, log, jobId);
     log.info({ intent: triage.intent, severity: triage.severity, category: triage.category }, 'Request triaged');
 
     await setSession(phone, {
@@ -90,6 +114,10 @@ async function processJob(job: Job<AgentJobData>): Promise<void> {
     try {
       repoPath = await cloneRepo(jobId, log);
     } catch (err: any) {
+      await flushTokensToSession(phone, jobId);
+      const session = await getSession(phone);
+      if (session) persistJobToHistory(session, 'failed', err.message);
+      clearJobTokenUsage(jobId);
       await setSession(phone, { state: 'failed' });
       await sendMessage(phone, MSG_ERROR_CLAUDE(err.message, jobId));
       return;
@@ -103,6 +131,10 @@ async function processJob(job: Job<AgentJobData>): Promise<void> {
     try {
       branchName = await createBranch(repoPath, jobId, log);
     } catch (err: any) {
+      await flushTokensToSession(phone, jobId);
+      const session = await getSession(phone);
+      if (session) persistJobToHistory(session, 'failed', err.message);
+      clearJobTokenUsage(jobId);
       await setSession(phone, { state: 'failed' });
       await sendMessage(phone, MSG_ERROR_CLAUDE(err.message, jobId));
       return;
@@ -187,7 +219,7 @@ async function processJob(job: Job<AgentJobData>): Promise<void> {
 
       // Phase 3-4: Deep architecture + workflow + conventions + risks
       await sendMessage(phone, '_Phase 3/4: Deep architecture mapping..._');
-      archDoc = await runDeepAnalysis(repoPath, scan, profile, log);
+      archDoc = await runDeepAnalysis(repoPath, scan, profile, log, jobId);
 
       // Phase 4: Finalize
       await sendMessage(phone, '_Phase 4/4: Generating understanding report..._');
@@ -222,6 +254,10 @@ async function processJob(job: Job<AgentJobData>): Promise<void> {
 
   } catch (err: any) {
     log.error({ err, jobId }, 'Unexpected worker error');
+    await flushTokensToSession(phone, jobId);
+    const session = await getSession(phone);
+    if (session) persistJobToHistory(session, 'failed', err.message || 'Internal error');
+    clearJobTokenUsage(jobId);
     await setSession(phone, { state: 'failed' });
     await sendMessage(phone, MSG_ERROR_CLAUDE('Internal error', jobId));
   } finally {
@@ -258,6 +294,10 @@ async function processQuery(
   try {
     repoPath = await cloneRepo(jobId, log);
   } catch (err: any) {
+    await flushTokensToSession(phone, jobId);
+    const session = await getSession(phone);
+    if (session) persistJobToHistory(session, 'failed', err.message);
+    clearJobTokenUsage(jobId);
     await setSession(phone, { state: 'failed' });
     await sendMessage(phone, `*Could not clone repository.*\n\n${err.message?.slice(0, 200)}`);
     return;
@@ -295,6 +335,12 @@ Keep the response under 3000 characters.`;
     log.error({ err, jobId }, 'Query Claude call failed');
     await sendMessage(phone, `*Error answering your question:* ${err.message?.slice(0, 200)}`);
   }
+
+  // Persist to history before cleanup
+  await flushTokensToSession(phone, jobId);
+  const sessionBeforeClear = await getSession(phone);
+  if (sessionBeforeClear) persistJobToHistory(sessionBeforeClear, 'query_answered');
+  clearJobTokenUsage(jobId);
 
   // Clean up — session back to idle
   log.info({ jobId, queryTime: elapsed() }, 'Query answered');
@@ -385,6 +431,10 @@ async function proceedToFix(
     );
 
     if (!claudeResult.success) {
+      await flushTokensToSession(phone, jobId);
+      const sessionSnap = await getSession(phone);
+      if (sessionSnap) persistJobToHistory(sessionSnap, 'failed', claudeResult.error || 'Unknown error');
+      clearJobTokenUsage(jobId);
       await setSession(phone, { state: 'failed' });
       await sendMessage(phone, MSG_ERROR_CLAUDE(claudeResult.error || 'Unknown error', jobId));
       return;
@@ -409,6 +459,10 @@ async function proceedToFix(
     );
 
     if (!buildResult.success) {
+      await flushTokensToSession(phone, jobId);
+      const sessionSnap = await getSession(phone);
+      if (sessionSnap) persistJobToHistory(sessionSnap, 'failed', buildResult.error || 'Unknown build error');
+      clearJobTokenUsage(jobId);
       await setSession(phone, { state: 'failed' });
       await sendMessage(phone, MSG_ERROR_BUILD(buildResult.error || 'Unknown build error'));
       return;
@@ -420,6 +474,10 @@ async function proceedToFix(
 
     await setSession(phone, { healAttempts: buildResult.healAttempts });
 
+    // Flush accumulated token data to session before handoff to messageHandler
+    await flushTokensToSession(phone, jobId);
+    clearJobTokenUsage(jobId);
+
     // ── Step 6/7: Preview / Auto-merge decision ──
     if (triage.autoMergeEligible && claudeResult.filesChanged.length <= 3) {
       await setSession(phone, { state: 'pushing', buildUrl: buildResult.buildUrl });
@@ -428,7 +486,7 @@ async function proceedToFix(
       const jobLog = logger.child({ jobId });
 
       try {
-        await commitAndPush(repoPath, branchName, claudeResult.summary, jobLog);
+        await commitAndPush(repoPath, branchName, claudeResult.summary, jobLog, claudeResult.filesChanged);
         const pr = await createPullRequest(
           branchName, issueText, claudeResult.summary, claudeResult.filesChanged, jobLog
         );
@@ -466,6 +524,10 @@ async function proceedToFix(
     log.info({ jobId, totalTime: elapsed(), severity: triage.severity }, 'Job completed');
   } catch (err: any) {
     log.error({ err, jobId }, 'Unexpected error in fix phase');
+    await flushTokensToSession(phone, jobId);
+    const sessionSnap = await getSession(phone);
+    if (sessionSnap) persistJobToHistory(sessionSnap, 'failed', err.message || 'Internal error during fix');
+    clearJobTokenUsage(jobId);
     await setSession(phone, { state: 'failed' });
     await sendMessage(phone, MSG_ERROR_CLAUDE('Internal error during fix', jobId));
   }
@@ -570,7 +632,7 @@ async function runFixerWithReview(
 
     const review = await reviewFix(
       issueText, diff, claudeResult.filesChanged, repoPath, log,
-      { bugSeverity }
+      { bugSeverity, jobId }
     );
 
     if (review.approved) {
@@ -644,6 +706,7 @@ worker.on('error', (err) => {
 // Graceful shutdown
 async function shutdown(signal: string): Promise<void> {
   logger.info({ signal }, 'Worker shutting down');
+  closeJobHistoryDb();
   await worker.close();
   process.exit(0);
 }
@@ -651,4 +714,5 @@ async function shutdown(signal: string): Promise<void> {
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
+initJobHistoryDb();
 logger.info('Job worker started (v3: intelligence + triage + review + heal + auto-merge)');

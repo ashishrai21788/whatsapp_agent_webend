@@ -133,6 +133,7 @@ export async function runDeepAnalysis(
   scan: SurfaceScanResult,
   profile: ProjectProfile,
   log: Logger,
+  jobId?: string,
 ): Promise<ArchitectureDoc> {
   const prompt = buildDeepAnalysisPrompt(scan, profile);
 
@@ -143,6 +144,8 @@ export async function runDeepAnalysis(
     const response = await callClaude(prompt, log, {
       cwd: repoPath,
       timeoutMs: 240_000, // 4 minutes
+      jobId,
+      step: 'deepAnalysis',
     });
 
     const elapsed = Math.round((Date.now() - startTime) / 1000);

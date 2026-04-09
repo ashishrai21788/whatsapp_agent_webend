@@ -36,6 +36,9 @@ import {
 } from '../services/whatsapp/whatsappService';
 import { cleanupJob } from '../services/cleanup';
 import { formatFullDetails } from '../services/intelligence/understandingReport';
+import { persistJobToHistory } from '../services/history/jobHistoryService';
+import { getRecentJobs, getStats, getCostSummary } from '../services/history/jobHistoryService';
+import { formatHistoryMessage, formatStatsMessage, formatCostMessage } from '../services/history/formatters';
 
 // WhatsApp webhook verification (GET)
 export function verifyWebhook(req: Request, res: Response): void {
@@ -118,6 +121,24 @@ async function processWebhookAsync(body: any): Promise<void> {
 
   if (command === 'cancel' || command === '/cancel') {
     await handleCancelCommand(phone, session, log);
+    return;
+  }
+
+  if (command === 'history' || command === '/history') {
+    const jobs = getRecentJobs(phone, 10);
+    await sendMessage(phone, formatHistoryMessage(jobs));
+    return;
+  }
+
+  if (command === 'stats' || command === '/stats') {
+    const stats = getStats(phone, 7);
+    await sendMessage(phone, formatStatsMessage(stats, 7));
+    return;
+  }
+
+  if (command === 'cost' || command === '/cost') {
+    const summary = getCostSummary(phone, 7);
+    await sendMessage(phone, formatCostMessage(summary, 7));
     return;
   }
 
@@ -205,6 +226,8 @@ async function handleCancelCommand(phone: string, session: Session | null, log: 
 
   if (cancelableStates.includes(session.state)) {
     log.info({ jobId: session.jobId, state: session.state }, 'User cancelled job');
+
+    persistJobToHistory(session, 'cancelled');
 
     if (session.jobId) {
       cleanupJob(session.jobId, logger.child({ jobId: session.jobId }));
@@ -340,6 +363,7 @@ async function handleUnderstandingConfirm(
 
   } else if (normalized === 'CANCEL') {
     log.info({ jobId: session.jobId }, 'User cancelled after understanding report');
+    persistJobToHistory(session, 'cancelled');
     cleanupJob(session.jobId, logger.child({ jobId: session.jobId }));
     await clearSession(phone);
     await sendMessage(phone, '*Cancelled.* Send a new issue anytime.');
@@ -393,7 +417,7 @@ async function handlePushConfirm(
     const jobLog = logger.child({ jobId: session.jobId });
 
     try {
-      await commitAndPush(session.repoPath, session.branchName, session.summary, jobLog);
+      await commitAndPush(session.repoPath, session.branchName, session.summary, jobLog, session.filesChanged);
 
       const pr = await createPullRequest(
         session.branchName,
@@ -416,6 +440,7 @@ async function handlePushConfirm(
       await sendMessage(phone, MSG_ERROR_PUSH(err.message));
     }
   } else if (normalized === 'NO') {
+    persistJobToHistory(session, 'discarded');
     cleanupJob(session.jobId, logger.child({ jobId: session.jobId }));
     await clearSession(phone);
     await sendMessage(phone, MSG_DISCARDED());
@@ -451,12 +476,14 @@ async function handlePRAction(
 
     // Only clean up after successful merge
     await deleteBranch(session.branchName, jobLog);
+    persistJobToHistory(session, 'merged');
     cleanupJob(session.jobId, jobLog);
     await clearSession(phone);
     await sendMessage(phone, MSG_MERGED(session.prUrl));
   } else if (isIgnore) {
     await closePullRequest(session.prNumber, jobLog);
     await deleteBranch(session.branchName, jobLog);
+    persistJobToHistory(session, 'closed');
     cleanupJob(session.jobId, jobLog);
     await clearSession(phone);
     await sendMessage(phone, MSG_PR_CLOSED());

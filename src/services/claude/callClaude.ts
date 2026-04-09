@@ -5,6 +5,7 @@ import { spawn } from 'child_process';
 import { config } from '../../config';
 import { Logger } from '../../utils/logger';
 import { buildClaudeEnv } from './env';
+import { trackTokens, TokenStep } from '../cost/tokenEstimator';
 
 const MAX_OUTPUT_SIZE = 5 * 1024 * 1024; // 5MB
 const DEFAULT_TIMEOUT_MS = 120_000; // 2 minutes
@@ -121,13 +122,20 @@ function callClaudeOnce(
 export async function callClaude(
   prompt: string,
   log: Logger,
-  options: { cwd?: string; timeoutMs?: number } = {}
+  options: { cwd?: string; timeoutMs?: number; jobId?: string; step?: TokenStep } = {}
 ): Promise<string> {
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
-      return await callClaudeOnce(prompt, log, options);
+      const response = await callClaudeOnce(prompt, log, options);
+
+      // Track token usage if jobId provided
+      if (options.jobId && options.step) {
+        trackTokens(options.jobId, options.step, prompt, response);
+      }
+
+      return response;
     } catch (err: any) {
       lastError = err;
 

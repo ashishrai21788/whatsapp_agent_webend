@@ -6,6 +6,7 @@ import { spawn } from 'child_process';
 import { config } from '../../config';
 import { Logger } from '../../utils/logger';
 import { buildClaudeEnv } from './env';
+import { trackTokens, TokenStep } from '../cost/tokenEstimator';
 
 export interface ClaudeRunResult {
   success: boolean;
@@ -171,6 +172,9 @@ export async function runClaudeCode(
 
       try {
         const result = parseClaudeOutput(stdout, log, jobId);
+        // Track token usage — determine step from jobId prefix
+        const step: TokenStep = jobId.startsWith('heal-') ? 'healer' : 'fixer';
+        trackTokens(jobId.replace(/^heal-/, '').replace(/-\d+$/, ''), step, prompt, stdout);
         resolve(result);
       } catch (parseErr) {
         log.error({ err: parseErr, stdout: stdout.slice(0, 1000), jobId }, 'Failed to parse Claude output');
@@ -252,12 +256,17 @@ export async function runClaudeQuery(
 
       // Extract raw text from JSON envelope
       const trimmed = stdout.trim();
+      let result = trimmed;
       try {
         const envelope = JSON.parse(trimmed);
-        resolve(String(envelope.result || trimmed));
+        result = String(envelope.result || trimmed);
       } catch {
-        resolve(trimmed); // Not JSON envelope — return raw
+        // Not JSON envelope — use raw
       }
+
+      // Track token usage for query step
+      trackTokens(jobId, 'query', prompt, result);
+      resolve(result);
     });
   });
 }
