@@ -1,0 +1,62 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npx tsc --noEmit*)",
+      "Bash(npm run build*)",
+      "Bash(npm run simulate*)",
+      "Bash(npm run test:*)",
+      "Bash(docker build*)",
+      "Bash(grep -r*process.env*src/*)",
+      "Bash(git status*)",
+      "Bash(git diff*)",
+      "Bash(git log*)"
+    ],
+    "deny": [
+      "Bash(docker-compose up*)",
+      "Bash(npm run dev*)",
+      "Bash(npm run worker*)",
+      "Bash(rm -rf /tmp/*)",
+      "Bash(git push*)",
+      "Bash(git reset --hard*)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash .claude/hooks/check-env-leak.sh",
+            "timeout": 10,
+            "statusMessage": "Checking RULE-007 (no process.env outside config)..."
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash .claude/hooks/typecheck.sh",
+            "timeout": 30,
+            "statusMessage": "Running type-check..."
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash .claude/hooks/protect-critical-files.sh",
+            "timeout": 5,
+            "statusMessage": "Checking if file is protected..."
+          }
+        ]
+      }
+    ]
+  }
+}
